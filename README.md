@@ -50,6 +50,7 @@ claude-quota --json                # 输出 JSON（含解析后的 windows 与�
 claude-quota --debug               # 输出诊断信息到 stderr（不含任何 secret）
 claude-quota --no-cache            # 跳过缓存，强制请求
 claude-quota --cache-ttl 60        # 设置缓存秒数（默认 60）
+claude-quota config show           # 查看 / 管理配置（见下「配置」）
 ```
 
 ### 输出示例
@@ -136,6 +137,20 @@ SERVICE                           OAUTH  PLAN   TIER                   MODIFIED
   - 例：`--cache-ttl 120` 覆盖配置里的 `cache_ttl_secs`。
   - `--no-cache` 只跳过**本次读取**（仍会写入新结果供下次使用）；要彻底关闭缓存请用配置 `cache_enabled: false`。
 - 文件不存在 → 用默认值；文件存在但 JSON 损坏 → 告警并回退默认值。
+
+### 命令行管理（config 子命令）
+
+无需手动编辑文件，可用 `config` 子命令读写：
+
+```text
+claude-quota config show                      # 查看配置路径与当前生效值
+claude-quota config path                      # 只打印配置文件路径
+claude-quota config set cache-ttl 120         # 写入 cache_ttl_secs = 120
+claude-quota config set cache-enabled false   # 写入 cache_enabled = false
+```
+
+- `set` 会**保留**文件里的其它键；取值会校验（`cache-ttl` 为非负整数秒、`cache-enabled` 为 true/false）。
+- 若现有配置文件不是合法 JSON，`set` 会**拒绝写入**以免覆盖你的内容（请先修复或删除）。
 
 ## 缓存
 

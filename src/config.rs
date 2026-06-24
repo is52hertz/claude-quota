@@ -15,6 +15,7 @@
 //! defaults.
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 
 #[derive(Deserialize, Default)]
@@ -56,5 +57,32 @@ impl Config {
         config_path()
             .map(|p| p.display().to_string())
             .unwrap_or_default()
+    }
+
+    /// Set one key in the config file, preserving any other keys already there.
+    /// Returns the file path on success. Refuses to clobber an existing file
+    /// that is present but not valid JSON.
+    pub fn set_value(key: &str, value: Value) -> std::io::Result<PathBuf> {
+        let path = config_path()
+            .ok_or_else(|| std::io::Error::other("cannot determine config path (HOME unset)"))?;
+
+        let mut obj: Map<String, Value> = match std::fs::read_to_string(&path) {
+            Ok(text) if text.trim().is_empty() => Map::new(),
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                std::io::Error::other(format!(
+                    "existing config at {} is not valid JSON ({e}); fix or remove it first",
+                    path.display()
+                ))
+            })?,
+            Err(_) => Map::new(),
+        };
+
+        obj.insert(key.to_string(), value);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let data = serde_json::to_string_pretty(&Value::Object(obj)).map_err(std::io::Error::other)?;
+        std::fs::write(&path, data)?;
+        Ok(path)
     }
 }
