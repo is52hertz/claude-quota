@@ -1,0 +1,553 @@
+//! claude-quota — local, read-only macOS CLI to inspect Claude Code account
+//! quota / rate-limit usage.
+//!
+//! Reads the Claude Code OAuth access token from the macOS Keychain and queries
+//! the Claude usage endpoint. Never uploads anything, never prints or persists
+//! secrets.
+
+mod cache;
+mod keychain;
+mod usage;
+
+use cache::Cache;
+use chrono::{DateTime, TimeZone, Utc};
+use clap::Parser;
+use keychain::{KeychainError, OauthCreds, ServiceMeta};
+use serde_json::{json, Value};
+use usage::UsageError;
+
+#[derive(Parser)]
+#[command(
+    name = "claude-quota",
+    version,
+    about = "Inspect Claude Code account quota / rate-limit usage (local, read-only)"
+)]
+struct Cli {
+    /// List detected Claude Code Keychain services (never shows secrets)
+    #[arg(long)]
+    list: bool,
+
+    /// Query a specific Keychain service name
+    #[arg(long)]
+    service: Option<String>,
+
+    /// Output JSON instead of a human table
+    #[arg(long)]
+    json: bool,
+
+    /// Print diagnostics to stderr (never secrets)
+    #[arg(long)]
+    debug: bool,
+
+    /// Skip the cache and force a fresh request
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Cache TTL in seconds
+    #[arg(long, default_value_t = 60)]
+    cache_ttl: i64,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    std::process::exit(if cli.list {
+        cmd_list(&cli)
+    } else {
+        cmd_query(&cli)
+    });
+}
+
+// ---------------------------------------------------------------------------
+// `--list`
+// ---------------------------------------------------------------------------
+
+fn cmd_list(cli: &Cli) -> i32 {
+    let services = match keychain::list_services() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("无法枚举 Keychain：{e}");
+            return 1;
+        }
+    };
+    if services.is_empty() {
+        eprintln!("未发现任何 Claude Code 凭证。请先用官方 Claude Code 登录（claude login）。");
+        return 1;
+    }
+
+    // Newest-modified first — this is also the auto-selection order.
+    let mut services = services;
+    services.sort_by(|a, b| b.modified.cmp(&a.modified));
+
+    struct Row {
+        service: String,
+        has_oauth: bool,
+        has_token: bool,
+        sub: Option<String>,
+        tier: Option<String>,
+        modified: Option<DateTime<Utc>>,
+        error: Option<String>,
+    }
+
+    let mut rows = Vec::new();
+    for s in &services {
+        match keychain::read_creds(&s.name) {
+            Ok(c) => rows.push(Row {
+                service: s.name.clone(),
+                has_oauth: true,
+                has_token: c.has_access_token(),
+                sub: c.subscription_type.clone(),
+                tier: c.rate_limit_tier.clone(),
+                modified: s.modified,
+                error: None,
+            }),
+            Err(e) => rows.push(Row {
+                service: s.name.clone(),
+                has_oauth: false,
+                has_token: false,
+                sub: None,
+                tier: None,
+                modified: s.modified,
+                error: Some(e.to_string()),
+            }),
+        }
+    }
+
+    if cli.json {
+        let arr: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "service": r.service,
+                    "hasOauth": r.has_oauth,
+                    "hasAccessToken": r.has_token,
+                    "subscriptionType": r.sub,
+                    "rateLimitTier": r.tier,
+                    "modified": r.modified.map(|d| d.to_rfc3339()),
+                    "error": r.error,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_default());
+        return 0;
+    }
+
+    let name_w = rows.iter().map(|r| r.service.len()).max().unwrap_or(7).max(7);
+    let tier_w = rows
+        .iter()
+        .filter_map(|r| r.tier.as_ref().map(String::len))
+        .max()
+        .unwrap_or(4)
+        .max(4);
+
+    println!(
+        "{:<nw$}  {:<5}  {:<5}  {:<tw$}  {}",
+        "SERVICE",
+        "OAUTH",
+        "PLAN",
+        "TIER",
+        "MODIFIED",
+        nw = name_w,
+        tw = tier_w
+    );
+    for (i, r) in rows.iter().enumerate() {
+        let oauth = if r.has_oauth {
+            if r.has_token {
+                "yes"
+            } else {
+                "no-tok"
+            }
+        } else {
+            "err"
+        };
+        let plan = r.sub.as_deref().unwrap_or("-");
+        let tier = r.tier.as_deref().unwrap_or("-");
+        let modified = r
+            .modified
+            .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "-".to_string());
+        // Mark the auto-selection default (newest modified).
+        let marker = if i == 0 { "*" } else { " " };
+        println!(
+            "{marker}{:<nw$}  {:<5}  {:<5}  {:<tw$}  {}",
+            r.service,
+            oauth,
+            plan,
+            tier,
+            modified,
+            nw = name_w,
+            tw = tier_w
+        );
+        if let Some(err) = &r.error {
+            println!("   └─ {err}");
+        }
+    }
+    println!("\n* = 默认自动选择（最近修改）");
+    0
+}
+
+// ---------------------------------------------------------------------------
+// default query
+// ---------------------------------------------------------------------------
+
+fn cmd_query(cli: &Cli) -> i32 {
+    // Build the ordered candidate list (service name + modified time).
+    let candidates: Vec<ServiceMeta> = match &cli.service {
+        Some(name) => {
+            // Pull modified time from the enumeration if available.
+            let modified = keychain::list_services()
+                .ok()
+                .and_then(|all| all.into_iter().find(|s| &s.name == name))
+                .and_then(|s| s.modified);
+            vec![ServiceMeta {
+                name: name.clone(),
+                modified,
+            }]
+        }
+        None => match keychain::list_services() {
+            Ok(mut all) => {
+                all.sort_by(|a, b| b.modified.cmp(&a.modified));
+                all
+            }
+            Err(e) => {
+                eprintln!("无法枚举 Keychain：{e}");
+                return 1;
+            }
+        },
+    };
+
+    if candidates.is_empty() {
+        eprintln!("未发现任何 Claude Code 凭证。请先用官方 Claude Code 登录（claude login）。");
+        return 1;
+    }
+
+    let primary = &candidates[0].name;
+
+    if cli.debug {
+        eprintln!("[debug] candidates ({}):", candidates.len());
+        for c in &candidates {
+            eprintln!(
+                "[debug]   {} (modified {})",
+                c.name,
+                c.modified
+                    .map(|d| d.to_rfc3339())
+                    .unwrap_or_else(|| "unknown".into())
+            );
+        }
+        eprintln!("[debug] primary target: {primary}");
+        eprintln!("[debug] no_cache={} cache_ttl={}", cli.no_cache, cli.cache_ttl);
+    }
+
+    // Cache-first: if the primary target has a fresh cached result, serve it
+    // without touching the Keychain or the network.
+    if !cli.no_cache {
+        if let Some(c) = Cache::load() {
+            if c.service == *primary && c.is_fresh(cli.cache_ttl) {
+                if cli.debug {
+                    eprintln!("[debug] serving fresh cache (age {}s)", c.age_secs());
+                }
+                render(
+                    cli,
+                    &c.service,
+                    c.subscription_type.as_deref(),
+                    c.rate_limit_tier.as_deref(),
+                    &c.raw,
+                    c.fetched_at,
+                    CacheState {
+                        cached: true,
+                        stale: false,
+                        age_secs: c.age_secs(),
+                    },
+                );
+                return 0;
+            }
+        }
+    }
+
+    // Try each candidate until one yields usage data.
+    let explicit = cli.service.is_some();
+    let mut last_problem: Option<String> = None;
+
+    for cand in &candidates {
+        let creds = match keychain::read_creds(&cand.name) {
+            Ok(c) => c,
+            Err(e) => {
+                debug_cred_error(cli, &cand.name, &e);
+                last_problem = Some(keychain_user_message(&e));
+                // A locked keychain affects every item — stop early.
+                if matches!(e, KeychainError::Locked(_)) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        debug_creds(cli, &cand.name, &creds);
+
+        let token = match creds.access_token() {
+            Some(t) => t,
+            None => {
+                if cli.debug {
+                    eprintln!("[debug] {} has no access token — skipping", cand.name);
+                }
+                last_problem = Some(format!("凭证 {} 缺少 accessToken。", cand.name));
+                continue;
+            }
+        };
+
+        match usage::fetch_usage(token) {
+            Ok(raw) => {
+                if cli.debug {
+                    eprintln!("[debug] usage fetched OK from {}", cand.name);
+                }
+                let now = Utc::now().timestamp();
+                let new_cache = Cache {
+                    service: cand.name.clone(),
+                    fetched_at: now,
+                    subscription_type: creds.subscription_type.clone(),
+                    rate_limit_tier: creds.rate_limit_tier.clone(),
+                    raw: raw.clone(),
+                };
+                if let Err(e) = new_cache.save() {
+                    if cli.debug {
+                        eprintln!("[debug] cache save failed: {e}");
+                    }
+                }
+                render(
+                    cli,
+                    &cand.name,
+                    creds.subscription_type.as_deref(),
+                    creds.rate_limit_tier.as_deref(),
+                    &raw,
+                    now,
+                    CacheState {
+                        cached: false,
+                        stale: false,
+                        age_secs: 0,
+                    },
+                );
+                return 0;
+            }
+            Err(UsageError::Unauthorized) => {
+                if cli.debug {
+                    eprintln!("[debug] 401 from {}", cand.name);
+                }
+                last_problem = Some(format!(
+                    "凭证 {} 已过期或无效（401）。请重新登录 Claude Code（claude login）。",
+                    cand.name
+                ));
+                // In auto mode, another account might still be valid.
+                if explicit {
+                    break;
+                }
+                continue;
+            }
+            Err(e @ UsageError::RateLimited { .. }) | Err(e @ UsageError::Network(_)) => {
+                // Transient / not account-specific: show stale cache if we have
+                // one for this service, otherwise report the error.
+                if cli.debug {
+                    eprintln!("[debug] transient error from {}: {e}", cand.name);
+                }
+                return handle_transient(cli, &cand.name, &e);
+            }
+            Err(e @ UsageError::Http { .. }) => {
+                eprintln!("请求 usage 接口失败：{e}");
+                return 1;
+            }
+        }
+    }
+
+    eprintln!(
+        "未能获取额度信息。{}",
+        last_problem.unwrap_or_else(|| "没有可用的凭证。".to_string())
+    );
+    1
+}
+
+/// On 429 / network error, fall back to a stale cache for the same service.
+fn handle_transient(cli: &Cli, service: &str, err: &UsageError) -> i32 {
+    let reason = match err {
+        UsageError::RateLimited { retry_after } => match retry_after {
+            Some(s) => format!("接口限流（429），请在 {s} 秒后重试。", s = s),
+            None => "接口限流（429）。".to_string(),
+        },
+        UsageError::Network(m) => format!("网络请求失败：{m}", m = m),
+        _ => err.to_string(),
+    };
+
+    if !cli.no_cache {
+        if let Some(c) = Cache::load() {
+            if c.service == service {
+                eprintln!("⚠ {reason} 显示缓存数据。");
+                render(
+                    cli,
+                    &c.service,
+                    c.subscription_type.as_deref(),
+                    c.rate_limit_tier.as_deref(),
+                    &c.raw,
+                    c.fetched_at,
+                    CacheState {
+                        cached: true,
+                        stale: true,
+                        age_secs: c.age_secs(),
+                    },
+                );
+                return 0;
+            }
+        }
+    }
+    eprintln!("{reason}");
+    1
+}
+
+// ---------------------------------------------------------------------------
+// rendering
+// ---------------------------------------------------------------------------
+
+struct CacheState {
+    cached: bool,
+    stale: bool,
+    age_secs: i64,
+}
+
+fn render(
+    cli: &Cli,
+    service: &str,
+    sub: Option<&str>,
+    tier: Option<&str>,
+    raw: &Value,
+    fetched_at: i64,
+    state: CacheState,
+) {
+    let now = Utc::now();
+    let windows = usage::extract_windows(raw);
+
+    if cli.json {
+        let win_json: Vec<Value> = windows
+            .iter()
+            .map(|w| {
+                json!({
+                    "label": w.label,
+                    "key": w.key,
+                    "usedPercent": w.used_pct.map(|p| p.round() as i64),
+                    "resetsAt": w.resets_at.map(|d| d.to_rfc3339()),
+                    "resetsIn": w.resets_at.map(|d| usage::human_until(d, now)),
+                })
+            })
+            .collect();
+        let obj = json!({
+            "plan": plan_display(sub),
+            "subscriptionType": sub,
+            "service": service,
+            "rateLimitTier": tier,
+            "fetchedAt": Utc.timestamp_opt(fetched_at, 0).single().map(|d| d.to_rfc3339()),
+            "cached": state.cached,
+            "stale": state.stale,
+            "ageSeconds": state.age_secs,
+            "windows": win_json,
+            "raw": raw,
+        });
+        println!("{}", serde_json::to_string_pretty(&obj).unwrap_or_default());
+        return;
+    }
+
+    println!("{}", plan_display(sub));
+    println!("Service: {service}");
+    if let Some(t) = tier {
+        println!("Tier: {t}");
+    }
+    println!();
+
+    if windows.is_empty() {
+        println!("（未能从 usage 响应解析出限额窗口，使用 --json 查看原始数据）");
+    } else {
+        for w in &windows {
+            let pct = w
+                .used_pct
+                .map(|p| format!("{}%", p.round() as i64))
+                .unwrap_or_else(|| "—".to_string());
+            let mut line = format!("{:<5}{pct}", w.label);
+            if let Some(r) = w.resets_at {
+                line.push_str(&format!("   resets in {}", usage::human_until(r, now)));
+            }
+            println!("{line}");
+        }
+    }
+
+    if state.stale {
+        println!("\n⚠ 缓存数据（{}秒前），可能已过期", state.age_secs);
+    } else if state.cached {
+        println!("\n(缓存数据，{}秒前)", state.age_secs);
+    }
+}
+
+fn plan_display(sub: Option<&str>) -> String {
+    match sub {
+        Some("max") => "Claude Max".to_string(),
+        Some("pro") => "Claude Pro".to_string(),
+        Some("team") => "Claude Team".to_string(),
+        Some("enterprise") => "Claude Enterprise".to_string(),
+        Some("free") => "Claude Free".to_string(),
+        Some(other) => format!("Claude ({other})"),
+        None => "Claude".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// debug helpers (never print secret values)
+// ---------------------------------------------------------------------------
+
+fn debug_creds(cli: &Cli, service: &str, creds: &OauthCreds) {
+    if !cli.debug {
+        return;
+    }
+    eprintln!("[debug] service: {service}");
+    eprintln!("[debug]   has access token: {}", creds.has_access_token());
+    eprintln!("[debug]   access token length: {}", creds.access_token_len());
+    eprintln!("[debug]   has refresh token: {}", creds.has_refresh_token());
+    eprintln!(
+        "[debug]   subscriptionType: {}",
+        creds.subscription_type.as_deref().unwrap_or("-")
+    );
+    eprintln!(
+        "[debug]   rateLimitTier: {}",
+        creds.rate_limit_tier.as_deref().unwrap_or("-")
+    );
+    match creds.expires_at {
+        Some(e) => {
+            let secs = if e > 100_000_000_000 { e / 1000 } else { e };
+            let human = Utc
+                .timestamp_opt(secs, 0)
+                .single()
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_else(|| "invalid".into());
+            eprintln!(
+                "[debug]   expiresAt: {e} ({human}, expired={})",
+                creds.is_expired(Utc::now())
+            );
+        }
+        None => eprintln!("[debug]   expiresAt: -"),
+    }
+}
+
+fn debug_cred_error(cli: &Cli, service: &str, err: &KeychainError) {
+    if cli.debug {
+        eprintln!("[debug] read_creds({service}) failed: {err}");
+    }
+}
+
+/// Translate a keychain error into a user-facing Chinese message.
+fn keychain_user_message(err: &KeychainError) -> String {
+    match err {
+        KeychainError::NotFound(s) => {
+            format!("未找到凭证 {s}。请先用官方 Claude Code 登录（claude login）。")
+        }
+        KeychainError::Locked(s) => format!(
+            "Keychain 被锁定或访问被拒绝（{s}）。请解锁登录钥匙串并允许 claude-quota / security 访问后重试。"
+        ),
+        KeychainError::MissingOauth(s) => format!("凭证 {s} 中没有 claudeAiOauth 数据。"),
+        KeychainError::Parse { service, message } => {
+            format!("凭证 {service} 的 JSON 解析失败：{message}")
+        }
+        KeychainError::Command(m) => format!("调用 security 失败：{m}"),
+    }
+}

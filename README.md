@@ -1,0 +1,125 @@
+# claude-quota
+
+一个 **macOS 本地** CLI 小工具：检查当前 Claude Code 账号的额度 / 限额窗口使用情况。
+
+- 只在本机运行，**不上传任何数据**
+- **不记录** prompt / response / token 日志
+- 从 macOS Keychain 读取 Claude Code 的 OAuth 凭证，请求 Claude 官方 usage 接口
+- 输出当前套餐、5h / 7d / Opus 等限额窗口的使用百分比与 reset 时间
+
+## 安装开发工具（mise 优先）
+
+本项目用 [mise](https://mise.jdx.dev/) 管理工具链，无需手动安装 rustup。
+
+全局安装 Rust：
+
+```sh
+mise use -g rust
+rustc --version
+cargo --version
+```
+
+在项目内（仓库已带 `mise.toml`，会自动选用）：
+
+```sh
+mise use rust
+cargo build --release
+```
+
+## 构建 / 运行 / 安装
+
+```sh
+# 构建（release）
+cargo build --release
+
+# 直接运行（开发期）
+cargo run --              # 自动选择凭证并显示额度
+cargo run -- --list       # 列出可检测到的凭证
+
+# 安装到 PATH
+cp target/release/claude-quota /usr/local/bin/claude-quota
+```
+
+## 用法
+
+```text
+claude-quota                       # 自动选择可用凭证并显示额度
+claude-quota --list                # 列出检测到的 Claude Code Keychain service（不显示 token）
+claude-quota --service "<name>"    # 指定某个 service 查询
+claude-quota --json                # 输出 JSON（含解析后的 windows 与原始响应 raw）
+claude-quota --debug               # 输出诊断信息到 stderr（不含任何 secret）
+claude-quota --no-cache            # 跳过缓存，强制请求
+claude-quota --cache-ttl 60        # 设置缓存秒数（默认 60）
+```
+
+### 输出示例
+
+```text
+Claude Max
+Service: Claude Code-credentials-c75681fc
+Tier: default_claude_max_5x
+
+5h   5%   resets in 4h
+7d   9%   resets in 6d
+Opus 12%  resets in 1d
+```
+
+> 只有当账号确实存在某个限额窗口时才会显示对应行。例如未触及 Opus 限额时，`Opus` 行会自动省略。
+> 其它更细分的限额（如按模型/范围划分的 weekly 限额）不在默认输出中，可用 `--json` 查看 `raw` 原始响应。
+
+### `--list` 示例
+
+```text
+SERVICE                           OAUTH  PLAN   TIER                   MODIFIED
+*Claude Code-credentials-c75681fc  yes    max    default_claude_max_5x  2026-06-24 05:32
+ Claude Code-credentials-1ec6ac84  yes    pro    default_claude_ai      2026-06-11 13:25
+ ...
+
+* = 默认自动选择（最近修改）
+```
+
+## 工作原理
+
+1. 用 `security dump-keychain ~/Library/Keychains/login.keychain-db` **只读元数据**枚举所有
+   `Claude Code-credentials` / `Claude Code-credentials-*` 这类 service（不读取、不打印密码）。
+2. 自动模式按 **修改时间最新** 选择目标 service（通常即当前账号），从而尽量避免多余的 Keychain 授权弹窗。
+3. 用 `security find-generic-password -s <service> -w` 读取该 service 的 JSON 负载，只取
+   `claudeAiOauth.accessToken`。
+4. 请求 `GET https://api.anthropic.com/api/oauth/usage`，带
+   `Authorization: Bearer <token>` 与 `anthropic-beta: oauth-2025-04-20`。
+5. 解析响应中的限额窗口并展示；成功结果写入本地缓存。
+
+## 安全说明
+
+- **只读 Keychain**：不会修改、写入或删除任何 Keychain 条目。
+- **绝不打印 secret**：access/refresh token、clientSecret 等永不出现在任何输出里。
+  `--debug` 仅显示 service 名、是否有 token、token 长度、subscriptionType、rateLimitTier、expiresAt。
+- **不上传本机数据**：唯一的网络请求是把你自己的 access token 发给 Claude 官方 usage 接口（无第三方）。
+- **缓存不含 secret**：缓存文件 `~/.cache/claude-quota/cache.json` 只保存 usage 数据与
+  套餐/tier，**不保存任何 token**。
+- 首次运行读取凭证时，macOS 可能弹出 Keychain 授权对话框，点「允许」即可。
+
+## 错误处理
+
+| 情况 | 行为 |
+| --- | --- |
+| 找不到任何凭证 | 提示运行官方 Claude Code 登录（`claude login`） |
+| 凭证 JSON 解析失败 | 提示 service 名与 parse error |
+| accessToken 缺失 | 自动模式下跳过该 service，尝试下一个 |
+| 401（token 过期） | 提示需重新登录；自动模式会尝试其它账号 |
+| 429（限流） | 显示 retry-after，并回退展示本地缓存（标记 stale） |
+| 网络失败 | 给出清晰错误，并回退展示缓存（标记 stale） |
+| Keychain 被锁 / 拒绝访问 | 提示解锁登录钥匙串并允许访问 |
+
+## 缓存
+
+- 路径：`~/.cache/claude-quota/cache.json`
+- 默认缓存 60 秒（`--cache-ttl` 可调，`--no-cache` 可跳过）
+- 命中新鲜缓存时不读取 Keychain、不发起网络请求
+- 429 / 网络失败时，若有同一 service 的缓存则展示并标记 stale
+
+## 说明
+
+`/api/oauth/usage` 为 Claude Code 使用的非公开接口，其响应字段可能随版本变化。
+本工具优先解析已知的 `five_hour` / `seven_day` / `seven_day_opus` 窗口；若结构变化导致解析为空，
+请用 `--json` 查看 `raw` 原始响应。
