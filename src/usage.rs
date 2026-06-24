@@ -124,47 +124,112 @@ const REL_RESET_KEYS: &[&str] = &[
     "seconds_until_reset",
 ];
 
-/// Top-level usage keys that map directly to the windows we display.
-const KNOWN_WINDOWS: &[(&str, &str)] = &[
-    ("five_hour", "5h"),
-    ("seven_day", "7d"),
-    ("seven_day_opus", "Opus"),
-];
-
-/// Keys carrying a different concept (alternate views / billing) that must not
-/// be mistaken for a rate-limit window during the fallback scan.
+/// Keys carrying a different concept (billing / alternate values) that must not
+/// be mistaken for a rate-limit window during the last-resort scan.
 const NOISE_KEYS: &[&str] = &["limits", "spend", "extra_usage"];
 
 /// Extract and order rate-limit windows from a raw usage response.
 ///
-/// Primary path: read the known top-level windows (`five_hour`, `seven_day`,
-/// `seven_day_opus`). A window is emitted only when its percentage is a real
-/// number, so an absent limit (a `null` value) is skipped.
+/// Primary path: the `limits[]` array — the account's authoritative, dynamic
+/// list of limits. Each entry carries `kind`, `percent`, `resets_at` and, for
+/// model-scoped weekly limits, `scope.model.display_name` (e.g. "Sonnet"), so
+/// the displayed windows adapt to whatever the account actually has.
 ///
-/// Fallback (only if none of the known keys are present, e.g. the response
-/// shape changed): a tolerant recursive scan that skips known noise keys.
+/// Fallback (older / limits-less responses): the top-level `five_hour` /
+/// `seven_day` / `seven_day_<model>` keys. Last resort: a tolerant scan.
 pub fn extract_windows(raw: &Value) -> Vec<Window> {
+    // Primary: limits[]
+    if let Some(limits) = raw.get("limits").and_then(Value::as_array) {
+        let out: Vec<Window> = limits.iter().filter_map(window_from_limit).collect();
+        if !out.is_empty() {
+            return finalize(out);
+        }
+    }
+
+    // Fallback: top-level window keys (`five_hour`, `seven_day`, `seven_day_*`).
     let mut out = Vec::new();
     if let Some(obj) = raw.as_object() {
-        for (key, label) in KNOWN_WINDOWS {
-            if let Some(w) = window_from_value(obj.get(*key), label, key) {
-                out.push(w);
+        if let Some(w) = window_from_value(obj.get("five_hour"), "5h", "five_hour") {
+            out.push(w);
+        }
+        if let Some(w) = window_from_value(obj.get("seven_day"), "7d", "seven_day") {
+            out.push(w);
+        }
+        for (k, v) in obj {
+            if let Some(suffix) = k.strip_prefix("seven_day_") {
+                if let Some(w) = window_from_value(Some(v), &scoped_label(suffix), k) {
+                    out.push(w);
+                }
             }
         }
     }
     if !out.is_empty() {
-        return out;
+        return finalize(out);
     }
 
+    // Last resort: tolerant recursive scan.
     walk(raw, "", &mut out);
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|w| seen.insert(w.label.clone()));
-    out.sort_by_key(|w| label_rank(&w.label));
-    out
+    finalize(out)
 }
 
-/// Build a window from a known top-level value. The percentage is used as-is
-/// (these fields are already on a 0–100 scale).
+/// Dedupe by label (keep first) and order 5h, 7d, Opus, then the rest.
+fn finalize(mut windows: Vec<Window>) -> Vec<Window> {
+    let mut seen = std::collections::HashSet::new();
+    windows.retain(|w| seen.insert(w.label.clone()));
+    windows.sort_by_key(|w| label_rank(&w.label));
+    windows
+}
+
+/// Build a window from one `limits[]` entry. Percentage is used as-is (0–100).
+fn window_from_limit(entry: &Value) -> Option<Window> {
+    let map = entry.as_object()?;
+    let pct = num_by_keys(map, &["percent", "utilization", "percentage"])?;
+    let kind = map.get("kind").and_then(Value::as_str).unwrap_or("");
+    let model = map
+        .get("scope")
+        .and_then(|s| s.get("model"))
+        .and_then(|m| m.get("display_name"))
+        .and_then(Value::as_str);
+    Some(Window {
+        label: limit_label(kind, model),
+        key: kind.to_string(),
+        used_pct: Some(pct),
+        resets_at: find_reset(map),
+    })
+}
+
+/// Friendly label for a `limits[]` entry.
+fn limit_label(kind: &str, model: Option<&str>) -> String {
+    match kind {
+        "session" => "5h".to_string(),
+        "weekly_all" => "7d".to_string(),
+        _ => match model {
+            Some(m) => m.to_string(), // e.g. "Sonnet", "Opus"
+            None if kind == "weekly_opus" => "Opus".to_string(),
+            None if kind.starts_with("weekly") => "7d".to_string(),
+            None if kind.is_empty() => "usage".to_string(),
+            None => kind.to_string(),
+        },
+    }
+}
+
+/// Title-case a `seven_day_<suffix>` scope name for the fallback path.
+fn scoped_label(suffix: &str) -> String {
+    match suffix {
+        "opus" => "Opus".to_string(),
+        "sonnet" => "Sonnet".to_string(),
+        "haiku" => "Haiku".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
+                None => other.to_string(),
+            }
+        }
+    }
+}
+
+/// Build a window from a top-level value (fallback path). Percentage used as-is.
 fn window_from_value(val: Option<&Value>, label: &str, key: &str) -> Option<Window> {
     let map = val?.as_object()?;
     let pct = num_by_keys(map, KNOWN_PCT_KEYS)?;
