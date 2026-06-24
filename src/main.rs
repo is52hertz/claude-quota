@@ -14,6 +14,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use clap::Parser;
 use keychain::{KeychainError, OauthCreds, ServiceMeta};
 use serde_json::{json, Value};
+use std::io::IsTerminal;
 use usage::UsageError;
 
 #[derive(Parser)]
@@ -450,33 +451,140 @@ fn render(
         return;
     }
 
-    println!("{}", plan_display(sub));
-    println!("Service: {service}");
-    if let Some(t) = tier {
-        println!("Tier: {t}");
+    // Color only on an interactive terminal and when NO_COLOR is unset.
+    // Bars (plain Unicode) are shown on any terminal; piped output is plain.
+    let is_tty = std::io::stdout().is_terminal();
+    let color = is_tty && std::env::var_os("NO_COLOR").is_none();
+
+    // Header: "<plan> · <tier>" then service, both compact.
+    let plan = plan_display(sub);
+    match tier {
+        Some(t) => println!(
+            "{} {} {}",
+            style(&plan, C_BOLD, color),
+            style("·", C_DIM, color),
+            style(t, C_DIM, color)
+        ),
+        None => println!("{}", style(&plan, C_BOLD, color)),
     }
+    println!("{}", style(service, C_DIM, color));
     println!();
 
     if windows.is_empty() {
         println!("（未能从 usage 响应解析出限额窗口，使用 --json 查看原始数据）");
     } else {
+        let label_w = windows
+            .iter()
+            .map(|w| w.label.chars().count())
+            .max()
+            .unwrap_or(4)
+            .max(4)
+            + 2;
         for w in &windows {
-            let pct = w
-                .used_pct
-                .map(|p| format!("{}%", p.round() as i64))
-                .unwrap_or_else(|| "—".to_string());
-            let mut line = format!("{:<5}{pct}", w.label);
-            if let Some(r) = w.resets_at {
-                line.push_str(&format!("   resets in {}", usage::human_until(r, now)));
-            }
-            println!("{line}");
+            print_window(w, label_w, is_tty, color, now);
         }
     }
 
     if state.stale {
-        println!("\n⚠ 缓存数据（{}秒前），可能已过期", state.age_secs);
+        println!();
+        println!(
+            "{}",
+            style(
+                &format!("⚠ 缓存数据（{}秒前），可能已过期", state.age_secs),
+                C_YELLOW,
+                color
+            )
+        );
     } else if state.cached {
-        println!("\n(缓存数据，{}秒前)", state.age_secs);
+        println!();
+        println!(
+            "{}",
+            style(&format!("(缓存数据，{}秒前)", state.age_secs), C_DIM, color)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// text styling (hand-rolled ANSI; no extra dependency)
+// ---------------------------------------------------------------------------
+
+const C_RESET: &str = "\x1b[0m";
+const C_BOLD: &str = "\x1b[1m";
+const C_DIM: &str = "\x1b[2m";
+const C_GREEN: &str = "\x1b[32m";
+const C_YELLOW: &str = "\x1b[33m";
+const C_RED: &str = "\x1b[31m";
+
+const BAR_WIDTH: usize = 20;
+
+/// Wrap `s` in an ANSI code when `enabled`, otherwise return it unchanged.
+fn style(s: &str, code: &str, enabled: bool) -> String {
+    if enabled {
+        format!("{code}{s}{C_RESET}")
+    } else {
+        s.to_string()
+    }
+}
+
+/// Threshold color: green < 50%, yellow 50–79%, red ≥ 80%.
+fn pct_color(p: f64) -> &'static str {
+    if p >= 80.0 {
+        C_RED
+    } else if p >= 50.0 {
+        C_YELLOW
+    } else {
+        C_GREEN
+    }
+}
+
+/// A fixed-width bar; filled portion in `pcol`, empty portion dimmed.
+fn render_bar(pct: f64, color: bool, pcol: &str) -> String {
+    let frac = (pct / 100.0).clamp(0.0, 1.0);
+    let filled = ((frac * BAR_WIDTH as f64).round() as usize).min(BAR_WIDTH);
+    let bar_filled = "█".repeat(filled);
+    let bar_empty = "░".repeat(BAR_WIDTH - filled);
+    if color {
+        format!("{pcol}{bar_filled}{C_DIM}{bar_empty}{C_RESET}")
+    } else {
+        format!("{bar_filled}{bar_empty}")
+    }
+}
+
+/// Print one window line. On a TTY: `label  bar  pct  resets`. When piped:
+/// a plain `label  pct  resets` line (no bar, no color).
+fn print_window(w: &usage::Window, label_w: usize, is_tty: bool, color: bool, now: DateTime<Utc>) {
+    let reset = w
+        .resets_at
+        .map(|r| format!("resets in {}", usage::human_until(r, now)))
+        .unwrap_or_default();
+    let label = format!("{:<label_w$}", w.label);
+
+    match w.used_pct {
+        Some(p) if is_tty => {
+            let pcol = pct_color(p);
+            let bar = render_bar(p, color, pcol);
+            let pct = style(&format!("{:>3}%", p.round() as i64), pcol, color);
+            if reset.is_empty() {
+                println!("{label}{bar}  {pct}");
+            } else {
+                println!("{label}{bar}  {pct}   {reset}");
+            }
+        }
+        Some(p) => {
+            let pct = format!("{:>3}%", p.round() as i64);
+            if reset.is_empty() {
+                println!("{label}{pct}");
+            } else {
+                println!("{label}{pct}   {reset}");
+            }
+        }
+        None => {
+            if reset.is_empty() {
+                println!("{label}  —");
+            } else {
+                println!("{label}  —   {reset}");
+            }
+        }
     }
 }
 

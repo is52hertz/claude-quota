@@ -54,18 +54,24 @@ claude-quota --cache-ttl 60        # 设置缓存秒数（默认 60）
 
 ### 输出示例
 
-```text
-Claude Max
-Service: Claude Code-credentials-c75681fc
-Tier: default_claude_max_5x
+在交互式终端中，每个限额窗口显示为「进度条 + 百分比 + reset 时间」，进度条与百分比按使用率着色
+（绿 <50%、黄 50–79%、红 ≥80%）：
 
-5h   5%   resets in 4h
-7d   9%   resets in 6d
-Opus 12%  resets in 1d
+```text
+Claude Max · default_claude_max_5x
+Claude Code-credentials-c75681fc
+
+5h      ███░░░░░░░░░░░░░░░░░   14%   resets in 4h
+7d      ██░░░░░░░░░░░░░░░░░░   10%   resets in 6d
+Sonnet  ░░░░░░░░░░░░░░░░░░░░    0%
 ```
 
-> 只有当账号确实存在某个限额窗口时才会显示对应行。例如未触及 Opus 限额时，`Opus` 行会自动省略。
-> 其它更细分的限额（如按模型/范围划分的 weekly 限额）不在默认输出中，可用 `--json` 查看 `raw` 原始响应。
+- 颜色仅在交互式终端启用；输出被**管道/重定向**或设置了 `NO_COLOR` 环境变量时自动关闭颜色。
+- 被**管道/重定向**时进一步降级为无进度条的纯文本（`claude-quota | grep` 仍可用）。
+- `--json` 输出不受样式影响。
+
+> **窗口随账号动态显示**：固定显示 `5h`（session）与 `7d`（weekly 合计），第三类「模型限额」按账号实际情况显示——
+> 你这种账号是 `Sonnet`，有 Opus 周限额的账号则显示 `Opus`。没有 reset 时间的窗口（如尚未起算的 0% 限额）省略 `resets in`。
 
 ### `--list` 示例
 
@@ -121,5 +127,6 @@ SERVICE                           OAUTH  PLAN   TIER                   MODIFIED
 ## 说明
 
 `/api/oauth/usage` 为 Claude Code 使用的非公开接口，其响应字段可能随版本变化。
-本工具优先解析已知的 `five_hour` / `seven_day` / `seven_day_opus` 窗口；若结构变化导致解析为空，
+本工具优先解析响应中的 `limits[]` 数组（账号实际限额的权威动态列表，含模型显示名与 reset 时间）；
+若该数组缺失，则回退解析顶层 `five_hour` / `seven_day` / `seven_day_<model>` 键；若仍解析为空，
 请用 `--json` 查看 `raw` 原始响应。
