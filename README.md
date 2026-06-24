@@ -54,15 +54,21 @@ claude-quota --cache-ttl 60        # 设置缓存秒数（默认 60）
 
 ### 输出示例
 
-```text
-Claude Max
-Service: Claude Code-credentials-c75681fc
-Tier: default_claude_max_5x
+在交互式终端中，每个限额窗口显示为「进度条 + 百分比 + reset 时间」，进度条与百分比按使用率着色
+（绿 <50%、黄 50–79%、红 ≥80%）：
 
-5h   5%   resets in 4h
-7d   9%   resets in 6d
-Opus 12%  resets in 1d
+```text
+Claude Max · default_claude_max_5x
+Claude Code-credentials-c75681fc
+
+5h    ██░░░░░░░░░░░░░░░░░░   11%   resets in 4h
+7d    ██░░░░░░░░░░░░░░░░░░    9%   resets in 6d
+Opus  █████████████████░░░   85%   resets in 1d
 ```
+
+- 颜色仅在交互式终端启用；输出被**管道/重定向**或设置了 `NO_COLOR` 环境变量时自动关闭颜色。
+- 被**管道/重定向**时进一步降级为无进度条的纯文本（`claude-quota | grep` 仍可用）。
+- `--json` 输出不受样式影响。
 
 > 只有当账号确实存在某个限额窗口时才会显示对应行。例如未触及 Opus 限额时，`Opus` 行会自动省略。
 > 其它更细分的限额（如按模型/范围划分的 weekly 限额）不在默认输出中，可用 `--json` 查看 `raw` 原始响应。
