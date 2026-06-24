@@ -117,12 +117,33 @@ SERVICE                           OAUTH  PLAN   TIER                   MODIFIED
 | 网络失败 | 给出清晰错误，并回退展示缓存（标记 stale） |
 | Keychain 被锁 / 拒绝访问 | 提示解锁登录钥匙串并允许访问 |
 
+## 配置
+
+可选配置文件：`~/.config/claude-quota/config.json`
+（若设置了 `XDG_CONFIG_HOME`，则为 `$XDG_CONFIG_HOME/claude-quota/config.json`）。
+目前用于控制缓存：
+
+```json
+{
+  "cache_enabled": true,
+  "cache_ttl_secs": 60
+}
+```
+
+- `cache_enabled`：缓存总开关（同时控制读与写）。设为 `false` 则完全不读也不写缓存。默认 `true`。
+- `cache_ttl_secs`：缓存新鲜窗口（秒）。默认 `60`。
+- **优先级**：命令行参数 > 配置文件 > 内置默认。
+  - 例：`--cache-ttl 120` 覆盖配置里的 `cache_ttl_secs`。
+  - `--no-cache` 只跳过**本次读取**（仍会写入新结果供下次使用）；要彻底关闭缓存请用配置 `cache_enabled: false`。
+- 文件不存在 → 用默认值；文件存在但 JSON 损坏 → 告警并回退默认值。
+
 ## 缓存
 
 - 路径：`~/.cache/claude-quota/cache.json`
-- 默认缓存 60 秒（`--cache-ttl` 可调，`--no-cache` 可跳过）
+- 默认缓存 60 秒；可用配置 `cache_ttl_secs` 或 `--cache-ttl` 调整，用配置 `cache_enabled: false` 或 `--no-cache` 跳过
 - 命中新鲜缓存时不读取 Keychain、不发起网络请求
 - 429 / 网络失败时，若有同一 service 的缓存则展示并标记 stale
+- 缓存文件**不含任何 token**
 
 ## 说明
 

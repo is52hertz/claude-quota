@@ -6,12 +6,14 @@
 //! secrets.
 
 mod cache;
+mod config;
 mod keychain;
 mod usage;
 
 use cache::Cache;
 use chrono::{DateTime, TimeZone, Utc};
 use clap::Parser;
+use config::Config;
 use keychain::{KeychainError, OauthCreds, ServiceMeta};
 use serde_json::{json, Value};
 use std::io::IsTerminal;
@@ -40,13 +42,13 @@ struct Cli {
     #[arg(long)]
     debug: bool,
 
-    /// Skip the cache and force a fresh request
+    /// Skip reading the cache this run and force a fresh request
     #[arg(long)]
     no_cache: bool,
 
-    /// Cache TTL in seconds
-    #[arg(long, default_value_t = 60)]
-    cache_ttl: i64,
+    /// Cache TTL in seconds (overrides config; default 60)
+    #[arg(long)]
+    cache_ttl: Option<i64>,
 }
 
 fn main() {
@@ -223,6 +225,14 @@ fn cmd_query(cli: &Cli) -> i32 {
 
     let primary = &candidates[0].name;
 
+    // Resolve caching: CLI flag > config file > built-in default.
+    // `caching_on` is the master switch (read + write); `--no-cache` only
+    // bypasses reading for this run (a fresh result is still written).
+    let cfg = Config::load();
+    let caching_on = cfg.cache_enabled.unwrap_or(true);
+    let read_cache = caching_on && !cli.no_cache;
+    let cache_ttl = cli.cache_ttl.or(cfg.cache_ttl_secs).unwrap_or(60);
+
     if cli.debug {
         eprintln!("[debug] candidates ({}):", candidates.len());
         for c in &candidates {
@@ -235,14 +245,18 @@ fn cmd_query(cli: &Cli) -> i32 {
             );
         }
         eprintln!("[debug] primary target: {primary}");
-        eprintln!("[debug] no_cache={} cache_ttl={}", cli.no_cache, cli.cache_ttl);
+        eprintln!("[debug] config: {}", Config::path_string());
+        eprintln!(
+            "[debug] caching_on={caching_on} read_cache={read_cache} cache_ttl={cache_ttl} (--no-cache={})",
+            cli.no_cache
+        );
     }
 
     // Cache-first: if the primary target has a fresh cached result, serve it
     // without touching the Keychain or the network.
-    if !cli.no_cache {
+    if read_cache {
         if let Some(c) = Cache::load() {
-            if c.service == *primary && c.is_fresh(cli.cache_ttl) {
+            if c.service == *primary && c.is_fresh(cache_ttl) {
                 if cli.debug {
                     eprintln!("[debug] serving fresh cache (age {}s)", c.age_secs());
                 }
@@ -301,16 +315,18 @@ fn cmd_query(cli: &Cli) -> i32 {
                     eprintln!("[debug] usage fetched OK from {}", cand.name);
                 }
                 let now = Utc::now().timestamp();
-                let new_cache = Cache {
-                    service: cand.name.clone(),
-                    fetched_at: now,
-                    subscription_type: creds.subscription_type.clone(),
-                    rate_limit_tier: creds.rate_limit_tier.clone(),
-                    raw: raw.clone(),
-                };
-                if let Err(e) = new_cache.save() {
-                    if cli.debug {
-                        eprintln!("[debug] cache save failed: {e}");
+                if caching_on {
+                    let new_cache = Cache {
+                        service: cand.name.clone(),
+                        fetched_at: now,
+                        subscription_type: creds.subscription_type.clone(),
+                        rate_limit_tier: creds.rate_limit_tier.clone(),
+                        raw: raw.clone(),
+                    };
+                    if let Err(e) = new_cache.save() {
+                        if cli.debug {
+                            eprintln!("[debug] cache save failed: {e}");
+                        }
                     }
                 }
                 render(
@@ -348,7 +364,7 @@ fn cmd_query(cli: &Cli) -> i32 {
                 if cli.debug {
                     eprintln!("[debug] transient error from {}: {e}", cand.name);
                 }
-                return handle_transient(cli, &cand.name, &e);
+                return handle_transient(cli, caching_on, &cand.name, &e);
             }
             Err(e @ UsageError::Http { .. }) => {
                 eprintln!("请求 usage 接口失败：{e}");
@@ -365,7 +381,7 @@ fn cmd_query(cli: &Cli) -> i32 {
 }
 
 /// On 429 / network error, fall back to a stale cache for the same service.
-fn handle_transient(cli: &Cli, service: &str, err: &UsageError) -> i32 {
+fn handle_transient(cli: &Cli, caching_on: bool, service: &str, err: &UsageError) -> i32 {
     let reason = match err {
         UsageError::RateLimited { retry_after } => match retry_after {
             Some(s) => format!("接口限流（429），请在 {s} 秒后重试。", s = s),
@@ -375,7 +391,7 @@ fn handle_transient(cli: &Cli, service: &str, err: &UsageError) -> i32 {
         _ => err.to_string(),
     };
 
-    if !cli.no_cache {
+    if caching_on {
         if let Some(c) = Cache::load() {
             if c.service == service {
                 eprintln!("⚠ {reason} 显示缓存数据。");
