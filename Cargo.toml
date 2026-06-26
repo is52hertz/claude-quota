@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Local macOS CLI to inspect Claude Code account quota / rate-limit usage"
 license = "MIT"
+repository = "https://github.com/is52hertz/claude-quota"
 
 [[bin]]
 name = "claude-quota"

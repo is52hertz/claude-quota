@@ -7,7 +7,22 @@
 - 从 macOS Keychain 读取 Claude Code 的 OAuth 凭证，请求 Claude 官方 usage 接口
 - 输出当前套餐、5h / 7d / Opus 等限额窗口的使用百分比与 reset 时间
 
-## 安装开发工具（mise 优先）
+## 安装（预编译二进制，推荐）
+
+macOS（Apple Silicon / Intel 均支持）一行安装：
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf \
+  https://github.com/is52hertz/claude-quota/releases/latest/download/claude-quota-installer.sh | sh
+```
+
+脚本会下载对应架构的二进制并安装到 `~/.local/bin`（请确保该目录在 `PATH` 中）。
+也可到 [Releases](https://github.com/is52hertz/claude-quota/releases) 页面手动下载 `.tar.xz` 包。
+
+> 通过浏览器手动下载的二进制，首次运行可能被 macOS Gatekeeper 拦截；可执行
+> `xattr -d com.apple.quarantine <path>/claude-quota` 解除（用上面的 `curl | sh` 安装则不受影响）。
+
+## 从源码构建 — 安装开发工具（mise 优先）
 
 本项目用 [mise](https://mise.jdx.dev/) 管理工具链，无需手动安装 rustup。
 
@@ -166,3 +181,7 @@ claude-quota config set cache-enabled false   # 写入 cache_enabled = false
 本工具优先解析响应中的 `limits[]` 数组（账号实际限额的权威动态列表，含模型显示名与 reset 时间）；
 若该数组缺失，则回退解析顶层 `five_hour` / `seven_day` / `seven_day_<model>` 键；若仍解析为空，
 请用 `--json` 查看 `raw` 原始响应。
+
+## License
+
+[MIT](LICENSE) © 2026 Teethe
