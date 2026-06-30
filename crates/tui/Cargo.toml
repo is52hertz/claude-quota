@@ -1,0 +1,19 @@
+[package]
+name = "claude-quota-tui"
+description = "Full-screen btop-style history / consumption-gradient panel for claude-quota (extension)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "claude-quota-tui"
+path = "src/main.rs"
+
+[dependencies]
+claude-quota-core = { path = "../core" }
+# ratatui bundles the crossterm backend (raw mode / alt screen / resize / events)
+# and ratatui::init()/restore() for safe terminal setup + teardown.
+ratatui = "0.29"
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4" }
