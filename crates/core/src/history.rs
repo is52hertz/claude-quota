@@ -197,7 +197,11 @@ mod tests {
     use super::*;
 
     fn pt(t: i64, pct: f64) -> Point {
-        Point { t, pct, reset: None }
+        Point {
+            t,
+            pct,
+            reset: None,
+        }
     }
 
     #[test]
@@ -234,11 +238,27 @@ mod tests {
     #[test]
     fn segment_resets_when_reset_time_advances() {
         let pts = vec![
-            Point { t: 0, pct: 50.0, reset: Some(1000) },
-            Point { t: 60, pct: 55.0, reset: Some(1000) },
+            Point {
+                t: 0,
+                pct: 50.0,
+                reset: Some(1000),
+            },
+            Point {
+                t: 60,
+                pct: 55.0,
+                reset: Some(1000),
+            },
             // same pct band but the window rolled over (reset advanced)
-            Point { t: 120, pct: 55.0, reset: Some(9000) },
-            Point { t: 180, pct: 58.0, reset: Some(9000) },
+            Point {
+                t: 120,
+                pct: 55.0,
+                reset: Some(9000),
+            },
+            Point {
+                t: 180,
+                pct: 58.0,
+                reset: Some(9000),
+            },
         ];
         let seg = current_segment(&pts);
         assert_eq!(seg.len(), 2);

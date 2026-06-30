@@ -86,7 +86,9 @@ impl Widget for BrailleGraph<'_> {
 }
 
 fn lerp(a: u8, b: u8, t: f64) -> u8 {
-    (a as f64 + (b as f64 - a as f64) * t).round().clamp(0.0, 255.0) as u8
+    (a as f64 + (b as f64 - a as f64) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 /// Linear interpolation across an ascending list of `(fraction, rgb)` stops.

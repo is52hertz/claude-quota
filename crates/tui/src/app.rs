@@ -152,10 +152,7 @@ impl App {
         let reset = latest.and_then(|p| p.reset);
         let rate = history::rate_per_min(&pts);
 
-        let header = Rect {
-            height: 1,
-            ..area
-        };
+        let header = Rect { height: 1, ..area };
         f.render_widget(
             Paragraph::new(self.window_header(now, label, cur_pct, reset, rate)),
             header,
@@ -289,7 +286,8 @@ fn rate_series(pts: &[Point], t_start: i64) -> Vec<(i64, f64)> {
         .windows(2)
         .filter_map(|w| {
             let dt_min = (w[1].t - w[0].t) as f64 / 60.0;
-            (dt_min > 0.0 && w[1].t >= t_start).then(|| (w[1].t, ((w[1].pct - w[0].pct) / dt_min).max(0.0)))
+            (dt_min > 0.0 && w[1].t >= t_start)
+                .then(|| (w[1].t, ((w[1].pct - w[0].pct) / dt_min).max(0.0)))
         })
         .collect()
 }
