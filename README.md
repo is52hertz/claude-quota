@@ -100,6 +100,47 @@ SERVICE                           OAUTH  PLAN   TIER                   MODIFIED
 * = 默认自动选择（最近修改）
 ```
 
+## 扩展：`claude-quota-tui` — 全屏历史 / 消耗梯度面板
+
+一个**可选的独立扩展**，做成类似 btop 的全屏面板：每分钟自动采样额度，并为每个限额窗口画出
+**盲文（braille）历史趋势图**——上方是使用率水位图（0–100，按使用率渐变着色），下方是更细的
+**消耗速率图**（%/min，冷→热着色），表头给出当前百分比、趋势箭头、速率、预计耗尽 ETA 与 reset 时间。
+
+> **与原工具隔离**：扩展是**另一个二进制** `claude-quota-tui`，重依赖（ratatui 终端框架）只编进它；
+> slim 的 `claude-quota` 体积与依赖**完全不受影响**。装不装、删不删都互不干扰。
+
+### 安装扩展
+
+与 slim 安装方式相同，装到同一个 `~/.local/bin`：
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf \
+  https://github.com/is52hertz/claude-quota/releases/latest/download/claude-quota-tui-installer.sh | sh
+```
+
+或从源码安装（需 Rust 工具链）：
+
+```sh
+cargo install --git https://github.com/is52hertz/claude-quota claude-quota-tui
+```
+
+> 卸载只需删除 `claude-quota-tui` 这一个文件，slim 工具不受影响。两者 lockstep 同版本发布，
+> 建议保持同一版本。
+
+### 用法
+
+```text
+claude-quota-tui                 # 打开全屏面板（默认每 60s 采样、显示最近 60 分钟）
+claude-quota-tui --interval 30   # 采样间隔秒数（最小 5）
+claude-quota-tui --since 120     # 显示最近多少分钟的历史
+claude-quota-tui --service "<name>"  # 指定某个 Keychain service
+# 退出：q / Esc / Ctrl-C ；设置 NO_COLOR 可关闭颜色
+```
+
+- 采样历史写入 `~/.cache/claude-quota/history.jsonl`（JSON Lines，**不含任何 token**，自动按约 7 天上限裁剪）。
+- 梯度需要 **≥2 个采样点**才能算出，刚启动的前一两分钟会显示「测量中」。
+- 窗口 reset 时使用率骤降，会在趋势图上自然呈现为一道断崖。
+
 ## 工作原理
 
 1. 用 `security dump-keychain ~/Library/Keychains/login.keychain-db` **只读元数据**枚举所有
@@ -118,7 +159,8 @@ SERVICE                           OAUTH  PLAN   TIER                   MODIFIED
   `--debug` 仅显示 service 名、是否有 token、token 长度、subscriptionType、rateLimitTier、expiresAt。
 - **不上传本机数据**：唯一的网络请求是把你自己的 access token 发给 Claude 官方 usage 接口（无第三方）。
 - **缓存不含 secret**：缓存文件 `~/.cache/claude-quota/cache.json` 只保存 usage 数据与
-  套餐/tier，**不保存任何 token**。
+  套餐/tier，**不保存任何 token**。扩展的历史文件 `~/.cache/claude-quota/history.jsonl` 同样**只含
+  非 secret 的采样数据**。
 - 首次运行读取凭证时，macOS 可能弹出 Keychain 授权对话框，点「允许」即可。
 
 ## 错误处理
