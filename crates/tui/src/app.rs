@@ -163,6 +163,9 @@ impl App {
         let rate_h = (rest - level_h).min(2);
 
         let t_start = now - self.since.as_secs() as i64;
+        // Carry a value forward across a brief blip (a missed sample) but show a
+        // real sampling interruption as a gap.
+        let max_gap = self.interval.as_secs_f64() * 2.5;
         let level_pts: Vec<(i64, f64)> = pts
             .iter()
             .filter(|p| p.t >= t_start)
@@ -179,6 +182,7 @@ impl App {
                 t_start,
                 t_end: now,
                 max: 100.0,
+                max_gap,
                 color: level_color,
             },
             Rect {
@@ -206,6 +210,7 @@ impl App {
                     t_start,
                     t_end: now,
                     max: rmax,
+                    max_gap,
                     color: rate_color,
                 },
                 Rect {

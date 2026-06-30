@@ -17,6 +17,11 @@ pub struct BrailleGraph<'a> {
     pub t_start: i64,
     pub t_end: i64,
     pub max: f64,
+    /// Longest carry-forward, in seconds: a dot-column more than this past the
+    /// nearest preceding sample renders blank, so a sampling interruption shows
+    /// as a real gap instead of a flat carried-forward line. Brief blips (a
+    /// missed sample) under this threshold are bridged smoothly.
+    pub max_gap: f64,
     /// Maps a value fraction (`0.0..=1.0`) to a cell color.
     pub color: fn(f64) -> Color,
 }
@@ -38,19 +43,23 @@ impl Widget for BrailleGraph<'_> {
         let span = (self.t_end - self.t_start).max(1) as f64;
 
         // Step-resample the series onto each dot-column: a column takes the last
-        // sample at or before its center time, or stays empty (gap) if none.
+        // sample at or before its center time, carried forward only across gaps
+        // up to `max_gap`. No preceding sample, or a longer gap (interruption),
+        // leaves the column blank.
         let mut col_val = vec![None; dot_cols];
         for (i, slot) in col_val.iter_mut().enumerate() {
             let tc = self.t_start as f64 + (i as f64 + 0.5) / dot_cols as f64 * span;
-            let mut v: Option<f64> = None;
+            let mut chosen: Option<(i64, f64)> = None;
             for &(t, val) in self.points {
                 if (t as f64) <= tc {
-                    v = Some(val);
+                    chosen = Some((t, val));
                 } else {
                     break;
                 }
             }
-            *slot = v;
+            *slot = chosen
+                .filter(|(t, _)| tc - *t as f64 <= self.max_gap)
+                .map(|(_, v)| v);
         }
 
         for cx in 0..w {
@@ -156,6 +165,7 @@ mod tests {
             t_start: 0,
             t_end: 600,
             max: 100.0,
+            max_gap: 1e9,
             color: gray,
         }
         .render(area, &mut buf);
@@ -176,6 +186,7 @@ mod tests {
             t_start: 0,
             t_end: 600,
             max: 100.0,
+            max_gap: 1e9,
             color: gray,
         }
         .render(area, &mut buf);
@@ -184,5 +195,28 @@ mod tests {
                 assert_eq!(buf.cell((x, y)).unwrap().symbol(), " ");
             }
         }
+    }
+
+    #[test]
+    fn gap_blanks_columns_past_max_gap() {
+        // One sample at t=0, then nothing. With a 120s carry-forward limit, only
+        // columns whose time is within 120s of t=0 are filled; the rest (the
+        // "interruption") stay blank.
+        let area = Rect::new(0, 0, 10, 1); // 20 dot-cols over 600s -> 30s each
+        let mut buf = Buffer::empty(area);
+        let pts = [(0_i64, 100.0_f64)];
+        BrailleGraph {
+            points: &pts,
+            t_start: 0,
+            t_end: 600,
+            max: 100.0,
+            max_gap: 120.0,
+            color: gray,
+        }
+        .render(area, &mut buf);
+        // cx=0 covers dot-col centers 15s/45s (<=120) -> filled.
+        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "\u{28FF}");
+        // cx=9 covers ~570s (>120) -> blank gap.
+        assert_eq!(buf.cell((9, 0)).unwrap().symbol(), " ");
     }
 }
