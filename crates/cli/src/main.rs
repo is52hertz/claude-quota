@@ -5,19 +5,14 @@
 //! the Claude usage endpoint. Never uploads anything, never prints or persists
 //! secrets.
 
-mod cache;
-mod config;
-mod keychain;
-mod usage;
-
-use cache::Cache;
 use chrono::{DateTime, TimeZone, Utc};
 use clap::{Parser, Subcommand};
-use config::Config;
-use keychain::{KeychainError, OauthCreds, ServiceMeta};
+use claude_quota_core::cache::Cache;
+use claude_quota_core::config::Config;
+use claude_quota_core::keychain::{self, KeychainError, OauthCreds, ServiceMeta};
+use claude_quota_core::usage::{self, UsageError};
 use serde_json::{json, Value};
 use std::io::IsTerminal;
-use usage::UsageError;
 
 #[derive(Parser)]
 #[command(

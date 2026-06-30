@@ -1,0 +1,17 @@
+[package]
+name = "claude-quota"
+description = "Local macOS CLI to inspect Claude Code account quota / rate-limit usage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "claude-quota"
+path = "src/main.rs"
+
+[dependencies]
+claude-quota-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+serde_json = "1"

@@ -173,6 +173,15 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "claude-quota-core",
+ "serde_json",
+]
+
+[[package]]
+name = "claude-quota-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
  "reqwest",
  "serde",
  "serde_json",
