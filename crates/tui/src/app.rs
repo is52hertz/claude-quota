@@ -183,6 +183,7 @@ impl App {
                 t_end: now,
                 max: 100.0,
                 max_gap,
+                baseline: false,
                 color: level_color,
             },
             Rect {
@@ -211,6 +212,7 @@ impl App {
                     t_end: now,
                     max: rmax,
                     max_gap,
+                    baseline: true,
                     color: rate_color,
                 },
                 Rect {
@@ -382,17 +384,25 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    /// A synthetic last-hour ramp across 5h / 7d / Opus windows.
+    /// A synthetic last-hour ramp across 5h / 7d / Opus windows, with an 8-minute
+    /// sampling interruption (gap) and a late burst on 5h (a rate spike).
     fn ramp_samples() -> Vec<Sample> {
         let now = Utc::now().timestamp();
         (0..30)
+            .filter(|i| !(12..20).contains(i)) // an 8-min interruption -> no-data gap
             .map(|i| {
                 let f = i as f64 / 29.0;
+                // 5h ramps gently, then bursts in the last few minutes.
+                let five_h = if i >= 27 {
+                    30.0 + (i - 26) as f64 * 6.0
+                } else {
+                    4.0 + f * 26.0
+                };
                 Sample {
                     t: now - (29 - i) * 60,
                     service: "Claude Code-credentials-test".to_string(),
                     windows: vec![
-                        win("session", "5h", 4.0 + f * 44.0, now + 3 * 3600),
+                        win("session", "5h", five_h, now + 3 * 3600),
                         win("weekly_all", "7d", 20.0 + f * 11.0, now + 4 * 86_400),
                         win("weekly_opus", "Opus", 10.0 + f * 32.0, now + 3 * 3600),
                     ],
