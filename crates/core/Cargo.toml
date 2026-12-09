@@ -1,0 +1,18 @@
+[package]
+name = "claude-quota-core"
+description = "Shared core for claude-quota: Keychain access, usage API, history + gradient math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "claude_quota_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Default features keep native-tls (Secure Transport on macOS) -> no OpenSSL needed.
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+chrono = { version = "0.4", features = ["serde"] }
