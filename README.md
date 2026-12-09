@@ -74,20 +74,24 @@ claude-quota config show           # 查看 / 管理配置（见下「配置」�
 （绿 <50%、黄 50–79%、红 ≥80%）：
 
 ```text
-Claude Max · default_claude_max_5x
-Claude Code-credentials-c75681fc
+Claude Ultra · default_claude_max_20x
+Claude Code-credentials
 
-5h      ███░░░░░░░░░░░░░░░░░   14%   resets in 4h
-7d      ██░░░░░░░░░░░░░░░░░░   10%   resets in 6d
-Sonnet  ░░░░░░░░░░░░░░░░░░░░    0%
+5h     ░░░░░░░░░░░░░░░░░░░░    0%
+7d     ████████████████████  100%   resets in 1d 17h (12-11 17:00)
+Fable  █████████████░░░░░░░   65%   resets in 1d 17h (12-11 17:00)   33%/50% of 7d
+
+7d 来源   Claude Code 100% · Chats 0% · Cowork 0% · Other 0%
+超额用量  未开启
 ```
 
-- 颜色仅在交互式终端启用；输出被**管道/重定向**或设置了 `NO_COLOR` 环境变量时自动关闭颜色。
+- 颜色与明暗层次仅在交互式终端启用；输出被**管道/重定向**或设置了 `NO_COLOR` 环境变量时自动关闭样式。
 - 被**管道/重定向**时进一步降级为无进度条的纯文本（`claude-quota | grep` 仍可用）。
 - `--json` 输出不受样式影响。
 
-> **窗口随账号动态显示**：固定显示 `5h`（session）与 `7d`（weekly 合计），第三类「模型限额」按账号实际情况显示——
-> 你这种账号是 `Sonnet`，有 Opus 周限额的账号则显示 `Opus`。没有 reset 时间的窗口（如尚未起算的 0% 限额）省略 `resets in`。
+> **窗口随账号动态显示**：固定显示 `5h`（session）与 `7d`（weekly 合计），模型/入口限额按账号实际情况显示
+> （如 `Sonnet`、`Opus`、`Fable` 等）。没有 reset 时间的窗口（如尚未起算的 0% 限额）省略 `resets in`。
+> 当响应包含 `seven_day_breakdown` / `weekly_scoped_shares` / `spend` 时，下方会按亮度深浅展示 7d 各入口来源占比与超额用量状态。
 
 ### `--list` 示例
 
@@ -153,16 +157,16 @@ claude-quota-tui --service "<name>"  # 指定某个 Keychain service
 2. 自动模式按 **修改时间最新** 选择目标 service（通常即当前账号），从而尽量避免多余的 Keychain 授权弹窗。
 3. 用 `security find-generic-password -s <service> -w` 读取该 service 的 JSON 负载，只取
    `claudeAiOauth.accessToken`。
-4. 请求 `GET https://api.anthropic.com/api/oauth/usage`，带
-   `Authorization: Bearer <token>` 与 `anthropic-beta: oauth-2025-04-20`。
-5. 解析响应中的限额窗口并展示；成功结果写入本地缓存。
+4. 请求 `GET https://api.anthropic.com/api/oauth/usage` 与 `GET https://api.anthropic.com/api/oauth/profile`，均带
+   `Authorization: Bearer <token>` 与 `anthropic-beta: oauth-2025-04-20`（前者取限额窗口与来源拆分，后者取实时套餐名与 tier，避免 Keychain 中登录快照过时；profile 失败时静默回退到 Keychain 字段）。
+5. 解析响应中的限额窗口、来源占比与超额用量状态并展示；成功结果写入本地缓存。
 
 ## 安全说明
 
 - **只读 Keychain**：不会修改、写入或删除任何 Keychain 条目。
-- **绝不打印 secret**：access/refresh token、clientSecret 等永不出现在任何输出里。
-  `--debug` 仅显示 service 名、是否有 token、token 长度、subscriptionType、rateLimitTier、expiresAt。
-- **不上传本机数据**：唯一的网络请求是把你自己的 access token 发给 Claude 官方 usage 接口（无第三方）。
+- **绝不打印 secret / PII**：access/refresh token、clientSecret、邮箱、姓名与 UUID 等永不出现在任何输出里。
+  `--debug` 仅显示 service 名、是否有 token、token 长度、planDisplayName、subscriptionType、rateLimitTier、expiresAt。
+- **不上传本机数据**：唯一的网络请求是把你自己的 access token 发给 Claude 官方 usage / profile 接口（无第三方）。
 - **缓存不含 secret**：缓存文件 `~/.cache/claude-quota/cache.json` 只保存 usage 数据与
   套餐/tier，**不保存任何 token**。扩展的历史文件 `~/.cache/claude-quota/history.jsonl` 同样**只含
   非 secret 的采样数据**。
