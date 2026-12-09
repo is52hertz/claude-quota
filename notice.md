@@ -30,6 +30,9 @@ Config: `dist-workspace.toml`. CI: `.github/workflows/release.yml`.
 - **Targets: macOS only** — `aarch64-apple-darwin` + `x86_64-apple-darwin`. The tool reads the login
   Keychain via `security` and uses Secure Transport (native-tls), so other platforms are intentionally
   excluded. Do not re-add Linux/Windows targets.
+- **GitHub runner override:** `dist-workspace.toml` pins `aarch64-apple-darwin = "macos-15"` under
+  `[dist.github-custom-runners]` because GitHub retired `macos-14` on 2026-11-02 while `dist` 0.32.0
+  still defaults ARM64 macOS builds to `macos-14`.
 - **Installers:** shell (`curl | sh`). dist auto-discovers **both** binary packages, so each
   release produces two: `claude-quota-installer.sh` (slim; README links the stable
   `releases/latest/download/claude-quota-installer.sh` URL) and `claude-quota-tui-installer.sh`

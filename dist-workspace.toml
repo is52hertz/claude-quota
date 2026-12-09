@@ -12,3 +12,7 @@ installers = ["shell"]
 # Target platforms to build apps for (Rust target-triple syntax)
 # macOS-only tool (reads Keychain via `security`, uses Secure Transport): build Apple targets only.
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
+[dist.github-custom-runners]
+# GitHub Actions retired macos-14 on 2026-11-02; dist 0.32.0 still defaults aarch64-apple-darwin to it.
+aarch64-apple-darwin = "macos-15"
