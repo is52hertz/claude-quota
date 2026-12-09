@@ -16,6 +16,8 @@ pub struct Cache {
     pub fetched_at: i64,
     pub subscription_type: Option<String>,
     pub rate_limit_tier: Option<String>,
+    #[serde(default)]
+    pub plan_display_name: Option<String>,
     /// Raw usage API response (no secrets).
     pub raw: Value,
 }
