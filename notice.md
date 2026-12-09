@@ -7,10 +7,11 @@ Durable, cross-task handoff notes. Keep concise; update when something here chan
 Cargo **workspace** (root `Cargo.toml` is a virtual manifest; shared
 `[workspace.package] version` for lockstep releases):
 
-- `crates/core` — lib `claude-quota-core`: Keychain, usage API, config, cache,
-  and `history` (sampling format + gradient math). Presentation-agnostic, **no
-  terminal-UI deps**. Both binaries depend on it; share logic here, don't
-  duplicate.
+- `crates/core` — lib `claude-quota-core`: Keychain, usage API, live OAuth
+  `profile` API (authoritative plan/tier so upgrades like Pro → Ultra aren't
+  masked by stale Keychain sign-in snapshots), config, cache, and `history`
+  (sampling format + gradient math). Presentation-agnostic, **no terminal-UI
+  deps**. Both binaries depend on it; share logic here, don't duplicate.
 - `crates/cli` — bin `claude-quota`: the original slim CLI. Deps: core + clap
   (+ chrono, serde_json). Must **never** pull ratatui/crossterm — verify with
   `cargo tree -p claude-quota -e normal | grep -i ratatui` (expect empty).

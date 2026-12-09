@@ -6,6 +6,8 @@ use crate::braille::{self, BrailleGraph};
 use crate::sample::{self, Msg};
 use chrono::{Local, TimeZone, Utc};
 use claude_quota_core::history::{self, Point, Sample};
+use claude_quota_core::profile;
+use claude_quota_core::usage;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -22,6 +24,7 @@ struct App {
     since: Duration,
     interval: Duration,
     service: Option<String>,
+    plan_display_name: Option<String>,
     sub: Option<String>,
     tier: Option<String>,
     last_update: Option<i64>,
@@ -41,6 +44,7 @@ pub fn run(
         since: Duration::from_secs(since_min * 60),
         interval,
         service: service.clone(),
+        plan_display_name: None,
         sub: None,
         tier: None,
         last_update: None,
@@ -57,8 +61,14 @@ pub fn run(
 
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                Msg::Ok { sample, sub, tier } => {
+                Msg::Ok {
+                    sample,
+                    plan_display_name,
+                    sub,
+                    tier,
+                } => {
                     app.last_update = Some(sample.t);
+                    app.plan_display_name = plan_display_name;
                     app.sub = sub;
                     app.tier = tier;
                     app.last_error = None;
@@ -90,7 +100,7 @@ impl App {
         let area = f.area();
         let now = Utc::now().timestamp();
 
-        let plan = plan_display(self.sub.as_deref());
+        let plan = profile::plan_display(self.plan_display_name.as_deref(), self.sub.as_deref());
         let tier = self
             .tier
             .as_deref()
@@ -136,13 +146,29 @@ impl App {
         constraints.push(Constraint::Min(1)); // footer
         let rows = Layout::vertical(constraints).split(inner);
 
+        let label_w = keys
+            .iter()
+            .map(|(_, l)| l.chars().count())
+            .max()
+            .unwrap_or(4)
+            .max(4)
+            + 1;
+
         for (i, (key, label)) in keys.iter().enumerate() {
-            self.draw_window(f, rows[i], now, key, label);
+            self.draw_window(f, rows[i], now, key, label, label_w);
         }
         self.draw_footer(f, rows[rows.len() - 1]);
     }
 
-    fn draw_window(&self, f: &mut Frame, area: Rect, now: i64, key: &str, label: &str) {
+    fn draw_window(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        now: i64,
+        key: &str,
+        label: &str,
+        label_w: usize,
+    ) {
         if area.height == 0 {
             return;
         }
@@ -154,7 +180,15 @@ impl App {
 
         let header = Rect { height: 1, ..area };
         f.render_widget(
-            Paragraph::new(self.window_header(now, label, cur_pct, reset, rate)),
+            Paragraph::new(self.window_header(
+                now,
+                label,
+                label_w,
+                area.width,
+                cur_pct,
+                reset,
+                rate,
+            )),
             header,
         );
 
@@ -224,10 +258,13 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn window_header(
         &self,
         now: i64,
         label: &str,
+        label_w: usize,
+        width: u16,
         pct: f64,
         reset: Option<i64>,
         rate: Option<f64>,
@@ -246,11 +283,23 @@ impl App {
         };
         let eta = eta_text(pct, reset, rate, now);
         let reset_txt = reset
-            .map(|r| format!("resets in {}", human_until(r, now)))
+            .and_then(|r| {
+                let target = Utc.timestamp_opt(r, 0).single()?;
+                let now_dt = Utc.timestamp_opt(now, 0).single()?;
+                let rel = usage::human_until(target, now_dt);
+                if rel == "now" {
+                    Some("resets now".to_string())
+                } else if width >= 76 {
+                    let abs = usage::format_reset_local(target, now_dt);
+                    Some(format!("resets in {rel} ({abs})"))
+                } else {
+                    Some(format!("resets in {rel}"))
+                }
+            })
             .unwrap_or_default();
 
         Line::from(vec![
-            Span::styled(format!("{label:<5}"), bold),
+            Span::styled(format!("{label:<label_w$}"), bold),
             Span::styled(format!("{pct:>3.0}%"), pct_style),
             Span::raw("  "),
             Span::raw(format!("{arrow} ")),
@@ -323,19 +372,6 @@ fn fmt_minutes(m: f64) -> String {
     }
 }
 
-fn human_until(target: i64, now: i64) -> String {
-    let s = target - now;
-    if s <= 0 {
-        "now".to_string()
-    } else if s >= 86_400 {
-        format!("{}d", s / 86_400)
-    } else if s >= 3_600 {
-        format!("{}h", s / 3_600)
-    } else {
-        format!("{}m", (s / 60).max(1))
-    }
-}
-
 fn arrow_for(rate: f64) -> &'static str {
     if rate <= 0.05 {
         "→"
@@ -362,18 +398,6 @@ fn label_rank(label: &str) -> u8 {
         "7d" => 1,
         "Opus" => 2,
         _ => 3,
-    }
-}
-
-fn plan_display(sub: Option<&str>) -> String {
-    match sub {
-        Some("max") => "Claude Max".to_string(),
-        Some("pro") => "Claude Pro".to_string(),
-        Some("team") => "Claude Team".to_string(),
-        Some("enterprise") => "Claude Enterprise".to_string(),
-        Some("free") => "Claude Free".to_string(),
-        Some(other) => format!("Claude ({other})"),
-        None => "Claude".to_string(),
     }
 }
 
@@ -426,8 +450,9 @@ mod tests {
             since: Duration::from_secs(3600),
             interval: Duration::from_secs(60),
             service: None,
-            sub: Some("max".to_string()),
-            tier: Some("default".to_string()),
+            plan_display_name: Some("Ultra".to_string()),
+            sub: Some("ultra".to_string()),
+            tier: Some("default_claude_max_20x".to_string()),
             last_update: Some(Utc::now().timestamp()),
             last_error: None,
             no_color: true,
@@ -456,7 +481,8 @@ mod tests {
         // Visible with: cargo test -p claude-quota-tui -- --nocapture
         println!("\n{text}");
 
-        // Labels and a footer are present, and braille dots were drawn.
+        // Labels, live plan display, and a footer are present, and braille dots were drawn.
+        assert!(text.contains("Claude Ultra"), "missing Claude Ultra title");
         assert!(text.contains("5h"), "missing 5h label");
         assert!(text.contains("7d"), "missing 7d label");
         assert!(text.contains("Opus"), "missing Opus label");

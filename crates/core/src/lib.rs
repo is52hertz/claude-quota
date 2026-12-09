@@ -9,4 +9,5 @@ pub mod cache;
 pub mod config;
 pub mod history;
 pub mod keychain;
+pub mod profile;
 pub mod usage;

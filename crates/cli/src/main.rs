@@ -10,7 +10,8 @@ use clap::{Parser, Subcommand};
 use claude_quota_core::cache::Cache;
 use claude_quota_core::config::Config;
 use claude_quota_core::keychain::{self, KeychainError, OauthCreds, ServiceMeta};
-use claude_quota_core::usage::{self, UsageError};
+use claude_quota_core::profile::{self, AccountProfile};
+use claude_quota_core::usage::{self, BreakdownRow, ExtraUsage, UsageError};
 use serde_json::{json, Value};
 use std::io::IsTerminal;
 
@@ -178,28 +179,44 @@ fn cmd_list(cli: &Cli) -> i32 {
         has_token: bool,
         sub: Option<String>,
         tier: Option<String>,
+        plan_display_name: Option<String>,
         modified: Option<DateTime<Utc>>,
         error: Option<String>,
     }
 
+    // Reuse cached live-profile metadata for the matching service (zero network).
+    let cached = Cache::load();
+
     let mut rows = Vec::new();
     for s in &services {
         match keychain::read_creds(&s.name) {
-            Ok(c) => rows.push(Row {
-                service: s.name.clone(),
-                has_oauth: true,
-                has_token: c.has_access_token(),
-                sub: c.subscription_type.clone(),
-                tier: c.rate_limit_tier.clone(),
-                modified: s.modified,
-                error: None,
-            }),
+            Ok(c) => {
+                let live = cached.as_ref().filter(|cache| cache.service == s.name);
+                let sub = live
+                    .and_then(|cache| cache.subscription_type.clone())
+                    .or(c.subscription_type.clone());
+                let tier = live
+                    .and_then(|cache| cache.rate_limit_tier.clone())
+                    .or(c.rate_limit_tier.clone());
+                let plan_display_name = live.and_then(|cache| cache.plan_display_name.clone());
+                rows.push(Row {
+                    service: s.name.clone(),
+                    has_oauth: true,
+                    has_token: c.has_access_token(),
+                    sub,
+                    tier,
+                    plan_display_name,
+                    modified: s.modified,
+                    error: None,
+                });
+            }
             Err(e) => rows.push(Row {
                 service: s.name.clone(),
                 has_oauth: false,
                 has_token: false,
                 sub: None,
                 tier: None,
+                plan_display_name: None,
                 modified: s.modified,
                 error: Some(e.to_string()),
             }),
@@ -215,6 +232,7 @@ fn cmd_list(cli: &Cli) -> i32 {
                     "hasOauth": r.has_oauth,
                     "hasAccessToken": r.has_token,
                     "subscriptionType": r.sub,
+                    "planDisplayName": r.plan_display_name,
                     "rateLimitTier": r.tier,
                     "modified": r.modified.map(|d| d.to_rfc3339()),
                     "error": r.error,
@@ -226,6 +244,12 @@ fn cmd_list(cli: &Cli) -> i32 {
     }
 
     let name_w = rows.iter().map(|r| r.service.len()).max().unwrap_or(7).max(7);
+    let plan_w = rows
+        .iter()
+        .filter_map(|r| r.sub.as_ref().map(String::len))
+        .max()
+        .unwrap_or(5)
+        .max(5);
     let tier_w = rows
         .iter()
         .filter_map(|r| r.tier.as_ref().map(String::len))
@@ -234,13 +258,14 @@ fn cmd_list(cli: &Cli) -> i32 {
         .max(4);
 
     println!(
-        "{:<nw$}  {:<5}  {:<5}  {:<tw$}  {}",
+        "{:<nw$}  {:<5}  {:<pw$}  {:<tw$}  {}",
         "SERVICE",
         "OAUTH",
         "PLAN",
         "TIER",
         "MODIFIED",
         nw = name_w,
+        pw = plan_w,
         tw = tier_w
     );
     for (i, r) in rows.iter().enumerate() {
@@ -262,13 +287,14 @@ fn cmd_list(cli: &Cli) -> i32 {
         // Mark the auto-selection default (newest modified).
         let marker = if i == 0 { "*" } else { " " };
         println!(
-            "{marker}{:<nw$}  {:<5}  {:<5}  {:<tw$}  {}",
+            "{marker}{:<nw$}  {:<5}  {:<pw$}  {:<tw$}  {}",
             r.service,
             oauth,
             plan,
             tier,
             modified,
             nw = name_w,
+            pw = plan_w,
             tw = tier_w
         );
         if let Some(err) = &r.error {
@@ -351,11 +377,15 @@ fn cmd_query(cli: &Cli) -> i32 {
                 if cli.debug {
                     eprintln!("[debug] serving fresh cache (age {}s)", c.age_secs());
                 }
+                let cached_profile = AccountProfile {
+                    subscription_type: c.subscription_type.clone(),
+                    rate_limit_tier: c.rate_limit_tier.clone(),
+                    plan_display_name: c.plan_display_name.clone(),
+                };
                 render(
                     cli,
                     &c.service,
-                    c.subscription_type.as_deref(),
-                    c.rate_limit_tier.as_deref(),
+                    &cached_profile,
                     &c.raw,
                     c.fetched_at,
                     CacheState {
@@ -405,13 +435,38 @@ fn cmd_query(cli: &Cli) -> i32 {
                 if cli.debug {
                     eprintln!("[debug] usage fetched OK from {}", cand.name);
                 }
+                let live_profile = match profile::fetch_profile(token) {
+                    Ok(p) => {
+                        if cli.debug {
+                            eprintln!(
+                                "[debug] profile fetched OK: planDisplayName={} subscriptionType={} rateLimitTier={}",
+                                p.plan_display_name.as_deref().unwrap_or("-"),
+                                p.subscription_type.as_deref().unwrap_or("-"),
+                                p.rate_limit_tier.as_deref().unwrap_or("-"),
+                            );
+                        }
+                        Some(p)
+                    }
+                    Err(e) => {
+                        if cli.debug {
+                            eprintln!("[debug] profile fetch failed (using keychain fallback): {e}");
+                        }
+                        None
+                    }
+                };
+                let resolved = AccountProfile::merge_with_keychain(
+                    live_profile,
+                    creds.subscription_type.clone(),
+                    creds.rate_limit_tier.clone(),
+                );
                 let now = Utc::now().timestamp();
                 if caching_on {
                     let new_cache = Cache {
                         service: cand.name.clone(),
                         fetched_at: now,
-                        subscription_type: creds.subscription_type.clone(),
-                        rate_limit_tier: creds.rate_limit_tier.clone(),
+                        subscription_type: resolved.subscription_type.clone(),
+                        rate_limit_tier: resolved.rate_limit_tier.clone(),
+                        plan_display_name: resolved.plan_display_name.clone(),
                         raw: raw.clone(),
                     };
                     if let Err(e) = new_cache.save() {
@@ -423,8 +478,7 @@ fn cmd_query(cli: &Cli) -> i32 {
                 render(
                     cli,
                     &cand.name,
-                    creds.subscription_type.as_deref(),
-                    creds.rate_limit_tier.as_deref(),
+                    &resolved,
                     &raw,
                     now,
                     CacheState {
@@ -486,11 +540,15 @@ fn handle_transient(cli: &Cli, caching_on: bool, service: &str, err: &UsageError
         if let Some(c) = Cache::load() {
             if c.service == service {
                 eprintln!("⚠ {reason} 显示缓存数据。");
+                let cached_profile = AccountProfile {
+                    subscription_type: c.subscription_type.clone(),
+                    rate_limit_tier: c.rate_limit_tier.clone(),
+                    plan_display_name: c.plan_display_name.clone(),
+                };
                 render(
                     cli,
                     &c.service,
-                    c.subscription_type.as_deref(),
-                    c.rate_limit_tier.as_deref(),
+                    &cached_profile,
                     &c.raw,
                     c.fetched_at,
                     CacheState {
@@ -520,14 +578,19 @@ struct CacheState {
 fn render(
     cli: &Cli,
     service: &str,
-    sub: Option<&str>,
-    tier: Option<&str>,
+    acct: &AccountProfile,
     raw: &Value,
     fetched_at: i64,
     state: CacheState,
 ) {
     let now = Utc::now();
     let windows = usage::extract_windows(raw);
+    let breakdown = usage::extract_breakdown(raw);
+    let extra = usage::extract_extra_usage(raw);
+    let plan = profile::plan_display(
+        acct.plan_display_name.as_deref(),
+        acct.subscription_type.as_deref(),
+    );
 
     if cli.json {
         let win_json: Vec<Value> = windows
@@ -539,19 +602,47 @@ fn render(
                     "usedPercent": w.used_pct.map(|p| p.round() as i64),
                     "resetsAt": w.resets_at.map(|d| d.to_rfc3339()),
                     "resetsIn": w.resets_at.map(|d| usage::human_until(d, now)),
+                    "resetsAtLocal": w.resets_at.map(|d| usage::format_reset_local(d, now)),
+                    "weeklyShare": w.weekly_share.as_ref().map(|s| json!({
+                        "usedPercentOfWeekly": s.used_pct_of_weekly.round() as i64,
+                        "allowancePercentOfWeekly": s.allowance_pct_of_weekly.round() as i64,
+                    })),
                 })
             })
             .collect();
+        let breakdown_json: Vec<Value> = breakdown
+            .iter()
+            .map(|b| {
+                json!({
+                    "key": b.key,
+                    "displayName": b.display_name,
+                    "percent": b.percent.round() as i64,
+                    "percentOfLimit": b.percent_of_limit.map(|p| p.round() as i64),
+                })
+            })
+            .collect();
+        let extra_json = extra.as_ref().map(|e| {
+            json!({
+                "enabled": e.enabled,
+                "usedAmount": e.used_amount,
+                "limitAmount": e.limit_amount,
+                "currency": e.currency,
+                "usedPercent": e.used_pct.map(|p| p.round() as i64),
+            })
+        });
         let obj = json!({
-            "plan": plan_display(sub),
-            "subscriptionType": sub,
+            "plan": plan,
+            "planDisplayName": acct.plan_display_name,
+            "subscriptionType": acct.subscription_type,
             "service": service,
-            "rateLimitTier": tier,
+            "rateLimitTier": acct.rate_limit_tier,
             "fetchedAt": Utc.timestamp_opt(fetched_at, 0).single().map(|d| d.to_rfc3339()),
             "cached": state.cached,
             "stale": state.stale,
             "ageSeconds": state.age_secs,
             "windows": win_json,
+            "breakdown": breakdown_json,
+            "extraUsage": extra_json,
             "raw": raw,
         });
         println!("{}", serde_json::to_string_pretty(&obj).unwrap_or_default());
@@ -564,8 +655,7 @@ fn render(
     let color = is_tty && std::env::var_os("NO_COLOR").is_none();
 
     // Header: "<plan> · <tier>" then service, both compact.
-    let plan = plan_display(sub);
-    match tier {
+    match acct.rate_limit_tier.as_deref() {
         Some(t) => println!(
             "{} {} {}",
             style(&plan, C_BOLD, color),
@@ -589,6 +679,16 @@ fn render(
             + 2;
         for w in &windows {
             print_window(w, label_w, is_tty, color, now);
+        }
+    }
+
+    if !breakdown.is_empty() || extra.is_some() {
+        println!();
+        if !breakdown.is_empty() {
+            print_breakdown(&breakdown, color);
+        }
+        if let Some(ex) = &extra {
+            print_extra_usage(ex, color);
         }
     }
 
@@ -657,13 +757,33 @@ fn render_bar(pct: f64, color: bool, pcol: &str) -> String {
     }
 }
 
-/// Print one window line. On a TTY: `label  bar  pct  resets`. When piped:
-/// a plain `label  pct  resets` line (no bar, no color).
+/// Print one window line. On a TTY: `label  bar  pct  resets  share`. When
+/// piped: a plain `label  pct  resets  share` line (no bar, no color).
 fn print_window(w: &usage::Window, label_w: usize, is_tty: bool, color: bool, now: DateTime<Utc>) {
-    let reset = w
-        .resets_at
-        .map(|r| format!("resets in {}", usage::human_until(r, now)))
-        .unwrap_or_default();
+    let mut extras = Vec::new();
+    if let Some(r) = w.resets_at {
+        let rel = usage::human_until(r, now);
+        if rel == "now" {
+            extras.push("resets now".to_string());
+        } else {
+            let abs = usage::format_reset_local(r, now);
+            extras.push(format!(
+                "resets in {rel} {}",
+                style(&format!("({abs})"), C_DIM, color)
+            ));
+        }
+    }
+    if let Some(s) = &w.weekly_share {
+        extras.push(style(
+            &format!(
+                "{:.0}%/{:.0}% of 7d",
+                s.used_pct_of_weekly, s.allowance_pct_of_weekly
+            ),
+            C_DIM,
+            color,
+        ));
+    }
+    let tail = extras.join("   ");
     let label = format!("{:<label_w$}", w.label);
 
     match w.used_pct {
@@ -671,39 +791,86 @@ fn print_window(w: &usage::Window, label_w: usize, is_tty: bool, color: bool, no
             let pcol = pct_color(p);
             let bar = render_bar(p, color, pcol);
             let pct = style(&format!("{:>3}%", p.round() as i64), pcol, color);
-            if reset.is_empty() {
+            if tail.is_empty() {
                 println!("{label}{bar}  {pct}");
             } else {
-                println!("{label}{bar}  {pct}   {reset}");
+                println!("{label}{bar}  {pct}   {tail}");
             }
         }
         Some(p) => {
             let pct = format!("{:>3}%", p.round() as i64);
-            if reset.is_empty() {
+            if tail.is_empty() {
                 println!("{label}{pct}");
             } else {
-                println!("{label}{pct}   {reset}");
+                println!("{label}{pct}   {tail}");
             }
         }
         None => {
-            if reset.is_empty() {
+            if tail.is_empty() {
                 println!("{label}  —");
             } else {
-                println!("{label}  —   {reset}");
+                println!("{label}  —   {tail}");
             }
         }
     }
 }
 
-fn plan_display(sub: Option<&str>) -> String {
-    match sub {
-        Some("max") => "Claude Max".to_string(),
-        Some("pro") => "Claude Pro".to_string(),
-        Some("team") => "Claude Team".to_string(),
-        Some("enterprise") => "Claude Enterprise".to_string(),
-        Some("free") => "Claude Free".to_string(),
-        Some(other) => format!("Claude ({other})"),
-        None => "Claude".to_string(),
+/// Print 7d surface breakdown using luminance levels:
+/// >=50% bold, 1–49% normal, 0% dimmed.
+fn print_breakdown(rows: &[BreakdownRow], color: bool) {
+    let sep = style(" · ", C_DIM, color);
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let text = format!("{} {:.0}%", r.display_name, r.percent);
+            if r.percent >= 50.0 {
+                style(&text, C_BOLD, color)
+            } else if r.percent > 0.0 {
+                text
+            } else {
+                style(&text, C_DIM, color)
+            }
+        })
+        .collect();
+    // "7d 来源" = 7 display columns; +3 spaces aligns with "超额用量" (8 cols + 2 spaces = 10).
+    println!("{}   {}", style("7d 来源", C_DIM, color), parts.join(&sep));
+}
+
+/// Print extra-usage / spend-beyond-plan status; dimmed when disabled,
+/// normal/colored when enabled.
+fn print_extra_usage(extra: &ExtraUsage, color: bool) {
+    let prefix = style("超额用量", C_DIM, color);
+    if !extra.enabled {
+        println!("{prefix}  {}", style("未开启", C_DIM, color));
+        return;
+    }
+
+    let mut summary = match (extra.used_amount, extra.limit_amount) {
+        (Some(used), Some(limit)) => format!(
+            "{} / {}",
+            format_amount(used, extra.currency.as_deref()),
+            format_amount(limit, extra.currency.as_deref())
+        ),
+        (Some(used), None) => format_amount(used, extra.currency.as_deref()),
+        (None, Some(limit)) => format!(
+            "上限 {}",
+            format_amount(limit, extra.currency.as_deref())
+        ),
+        (None, None) => "已开启".to_string(),
+    };
+    if let Some(p) = extra.used_pct {
+        let pct_text = style(&format!("{:.0}%", p), pct_color(p), color);
+        summary.push_str(&format!(" ({pct_text})"));
+    }
+    println!("{prefix}  {summary}");
+}
+
+fn format_amount(amount: f64, currency: Option<&str>) -> String {
+    match currency.map(|c| c.to_ascii_uppercase()).as_deref() {
+        Some("USD") | None => format!("${amount:.2}"),
+        Some("EUR") => format!("€{amount:.2}"),
+        Some("GBP") => format!("£{amount:.2}"),
+        Some(code) => format!("{code} {amount:.2}"),
     }
 }
 
